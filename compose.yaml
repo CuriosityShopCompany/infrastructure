@@ -1,0 +1,225 @@
+name: curiosityshop
+x-db: &db
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_SSLMODE: disable
+
+x-order-db: &order-db
+  <<: *db
+  DB_NAME: ${ORDER_DB_NAME:?Required}
+  DB_USER: ${ORDER_DB_USER:?Required}
+  DB_PASSWORD: ${ORDER_DB_PASSWORD:?Required}
+
+x-logistics-db: &logistics-db
+  <<: *db
+  DB_NAME: ${LOGISTICS_DB_NAME:?Required}
+  DB_USER: ${LOGISTICS_DB_USER:?Required}
+  DB_PASSWORD: ${LOGISTICS_DB_PASSWORD:?Required}
+
+x-pickup-db: &pickup-db
+  <<: *db
+  DB_NAME: ${PICKUP_DB_NAME:?Required}
+  DB_USER: ${PICKUP_DB_USER:?Required}
+  DB_PASSWORD: ${PICKUP_DB_PASSWORD:?Required}
+
+x-app-env: &app-env
+  HTTP_PORT: "8080"
+  GRPC_PORT: "50051"
+  METRICS_PORT: "9090"
+  METRICS_ENABLED: "true"
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+
+x-app: &app
+  profiles: [apps]
+  restart: unless-stopped
+  stop_grace_period: 30s
+  networks: [shop, db, kafka, monitoring]
+  depends_on:
+    postgres:
+      condition: service_healthy
+    kafka-init:
+      condition: service_completed_successfully
+
+x-migration: &migration
+  profiles: [migrations]
+  restart: "no"
+  networks: [db]
+  depends_on:
+    postgres:
+      condition: service_healthy
+  command: [up]
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Required}
+      POSTGRES_DB: ${POSTGRES_DB:?Required}
+
+      ORDER_DB_NAME: ${ORDER_DB_NAME:?Required}
+      ORDER_DB_USER: ${ORDER_DB_USER:?Required}
+      ORDER_DB_PASSWORD: ${ORDER_DB_PASSWORD:?Required}
+
+      LOGISTICS_DB_NAME: ${LOGISTICS_DB_NAME:?Required}
+      LOGISTICS_DB_USER: ${LOGISTICS_DB_USER:?Required}
+      LOGISTICS_DB_PASSWORD: ${LOGISTICS_DB_PASSWORD:?Required}
+
+      PICKUP_DB_NAME: ${PICKUP_DB_NAME:?Required}
+      PICKUP_DB_USER: ${PICKUP_DB_USER:?Required}
+      PICKUP_DB_PASSWORD: ${PICKUP_DB_PASSWORD:?Required}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    networks: [db]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  kafka:
+    image: apache/kafka:4.1.2
+    restart: unless-stopped
+    env_file: [./kafka/kafka.env]
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks: [kafka]
+    healthcheck:
+      test: [CMD-SHELL, '/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list']
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+
+  kafka-init:
+    image: apache/kafka:4.1.2
+    restart: "no"
+    entrypoint: [/bin/sh, /init.sh]
+    environment:
+      KAFKA_ORDER_TOPIC: ${KAFKA_ORDER_TOPIC:?Required}
+      KAFKA_LOGISTICS_TOPIC: ${KAFKA_LOGISTICS_TOPIC:?Required}
+      KAFKA_PICKUP_TOPIC: ${KAFKA_PICKUP_TOPIC:?Required}
+      KAFKA_TOPIC_PARTITIONS: ${KAFKA_TOPIC_PARTITIONS:-3}
+    volumes:
+      - ./kafka/init.sh:/init.sh:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks: [kafka]
+
+  order-service:
+    <<: *app
+    build:
+      context: ${ORDER_CONTEXT:-../order-service}
+      dockerfile: Dockerfile
+    environment:
+      <<: [*order-db, *app-env]
+      KAFKA_GROUP_ID: ${KAFKA_ORDER_GROUP:?Required}
+      KAFKA_PRODUCE_TOPIC: ${KAFKA_ORDER_TOPIC:?Required}
+      KAFKA_CONSUME_TOPICS: ${KAFKA_LOGISTICS_TOPIC:?Required},${KAFKA_PICKUP_TOPIC:?Required}
+      LOGISTICS_GRPC_ADDR: logistics-service:50051
+      PICKUP_GRPC_ADDR: order-service:50051
+
+  logistics-service:
+    <<: *app
+    build:
+      context: ${LOGISTICS_CONTEXT:-../logistics-service}
+      dockerfile: Dockerfile
+    environment:
+      <<: [*logistics-db, *app-env]
+      KAFKA_GROUP_ID: ${KAFKA_LOGISTICS_GROUP:?Required}
+      KAFKA_PRODUCE_TOPIC: ${KAFKA_LOGISTICS_TOPIC:?Required}
+      KAFKA_CONSUME_TOPICS: ${KAFKA_ORDER_TOPIC:?Required},${KAFKA_PICKUP_TOPIC:?Required}
+      ORDER_GRPC_ADDR: order-service:50051
+      PICKUP_GRPC_ADDR: order-service:50051
+
+  pickup-service:
+    <<: *app
+    build:
+      context: ${PICKUP_CONTEXT:-../order-service}
+      dockerfile: Dockerfile
+    environment:
+      <<: [*pickup-db, *app-env]
+      KAFKA_GROUP_ID: ${KAFKA_PICKUP_GROUP:?Required}
+      KAFKA_PRODUCE_TOPIC: ${KAFKA_PICKUP_TOPIC:?Required}
+      KAFKA_CONSUME_TOPICS: ${KAFKA_ORDER_TOPIC:?Required},${KAFKA_LOGISTICS_TOPIC:?Required}
+      ORDER_GRPC_ADDR: order-service:50051
+      LOGISTICS_GRPC_ADDR: logistics-service:50051
+
+  order-migrations:
+    <<: *migration
+    build:
+      context: ${ORDER_CONTEXT:-../order-service}
+      dockerfile: Dockerfile.migrations
+    environment: *order-db
+
+  logistics-migrations:
+    <<: *migration
+    build:
+      context: ${LOGISTICS_CONTEXT:-../logistics-service}
+      dockerfile: Dockerfile.migrations
+    environment: *logistics-db
+
+  pickup-migrations:
+    <<: *migration
+    build:
+      context: ${PICKUP_CONTEXT:-../order-service}
+      dockerfile: Dockerfile.migrations
+    environment: *pickup-db
+
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HTTP_HOST_PORT:-8080}:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: [shop]
+    healthcheck:
+      test: [CMD-SHELL, 'wget -q -O /dev/null http://127.0.0.1/health']
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks: [monitoring]
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Required}
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    networks: [monitoring]
+
+volumes:
+  postgres_data:
+  kafka_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  shop:
+    driver: bridge
+  db:
+    internal: true
+  kafka:
+    internal: true
+  monitoring:
+    driver: bridge
