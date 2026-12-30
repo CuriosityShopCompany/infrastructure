@@ -121,7 +121,7 @@ services:
       KAFKA_PRODUCE_TOPIC: ${KAFKA_ORDER_TOPIC:?Required}
       KAFKA_CONSUME_TOPICS: ${KAFKA_LOGISTICS_TOPIC:?Required},${KAFKA_PICKUP_TOPIC:?Required}
       LOGISTICS_GRPC_ADDR: logistics-service:50051
-      PICKUP_GRPC_ADDR: order-service:50051
+      PICKUP_GRPC_ADDR: pickup-service:50051
 
   logistics-service:
     <<: *app
@@ -139,7 +139,7 @@ services:
   pickup-service:
     <<: *app
     build:
-      context: ${PICKUP_CONTEXT:-../order-service}
+      context: ${PICKUP_CONTEXT:-../pickup-service}
       dockerfile: Dockerfile
     environment:
       <<: [*pickup-db, *app-env]
@@ -166,7 +166,7 @@ services:
   pickup-migrations:
     <<: *migration
     build:
-      context: ${PICKUP_CONTEXT:-../order-service}
+      context: ${PICKUP_CONTEXT:-../pickup-service}
       dockerfile: Dockerfile.migrations
     environment: *pickup-db
 
