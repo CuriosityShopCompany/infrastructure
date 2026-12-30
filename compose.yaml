@@ -47,7 +47,10 @@ x-migration: &migration
   depends_on:
     postgres:
       condition: service_healthy
-  command: [up]
+  volumes:
+    - ./postgres/migrate.sh:/usr/local/bin/shop-migrate.sh:ro
+  entrypoint: ["/bin/sh", "/usr/local/bin/shop-migrate.sh"]
+  command: ["up"]
 
 services:
   postgres:
@@ -155,6 +158,7 @@ services:
       context: ${ORDER_CONTEXT:-../order-service}
       dockerfile: Dockerfile.migrations
     environment: *order-db
+    command: ["up"]
 
   logistics-migrations:
     <<: *migration
